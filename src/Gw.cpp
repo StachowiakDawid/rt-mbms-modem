@@ -21,8 +21,16 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <linux/if_tun.h>
 #include <net/if.h>
+#ifdef __APPLE__
+#include <net/if_utun.h>
+#include <netinet/in_var.h>
+#include <sys/kern_control.h>
+#include <sys/sys_domain.h>
+#include <sys/uio.h>
+#else
+#include <linux/if_tun.h>
+#endif
 #include <netinet/ip.h>
 #include <netinet/udp.h>
 #include <sys/ioctl.h>
@@ -30,6 +38,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
 
 #include "spdlog/spdlog.h"
 
@@ -41,13 +51,14 @@ void Gw::write_pdu_mch(uint32_t mch_idx, uint32_t lcid, srsran::unique_byte_buff
     if (_tun_fd < 0) {
       spdlog::warn("TUN/TAP not up - dropping gw RX message\n");
     } else {
-      auto ip_hdr = reinterpret_cast<iphdr*>(pdu->msg);
-      if (ip_hdr->protocol == 17 /*UDP*/) {
-        auto udp_hdr = reinterpret_cast<udphdr*>(pdu->msg + 4U * ip_hdr->ihl);
+      // BSD-style header structs: available on both glibc and macOS
+      auto ip_hdr = reinterpret_cast<struct ip*>(pdu->msg);
+      if (ip_hdr->ip_p == 17 /*UDP*/) {
+        auto udp_hdr = reinterpret_cast<udphdr*>(pdu->msg + 4U * ip_hdr->ip_hl);
         char dest[INET6_ADDRSTRLEN] = "";   // NOLINT
-        inet_ntop(AF_INET, (const void*)&ip_hdr->daddr, dest, sizeof(dest));
+        inet_ntop(AF_INET, (const void*)&ip_hdr->ip_dst, dest, sizeof(dest));
 
-        _phy.set_dest_for_lcid(mch_idx, lcid, std::string(dest) + ":" + std::to_string(ntohs(udp_hdr->dest)));
+        _phy.set_dest_for_lcid(mch_idx, lcid, std::string(dest) + ":" + std::to_string(ntohs(udp_hdr->uh_dport)));
 
         auto ptr = reinterpret_cast<uint16_t*>(ip_hdr);
         int32_t sum = 0;
@@ -66,14 +77,24 @@ void Gw::write_pdu_mch(uint32_t mch_idx, uint32_t lcid, srsran::unique_byte_buff
         sum += (sum >> 16);
 
         uint16_t chk = ~sum;
-        if (ip_hdr->check != chk) {
-          spdlog::info("Wrong IP header checksum {}, should be {}. Correcting.", ip_hdr->check, chk);
-          ip_hdr->check = chk;
+        if (ip_hdr->ip_sum != chk) {
+          spdlog::info("Wrong IP header checksum {}, should be {}. Correcting.", ip_hdr->ip_sum, chk);
+          ip_hdr->ip_sum = chk;
         }
       }
 
       _wr_mutex.lock();
+#ifdef __APPLE__
+      // utun expects a 4-byte protocol family header in front of every packet
+      uint32_t af = htonl((pdu->msg[0] >> 4) == 6 ? AF_INET6 : AF_INET);
+      struct iovec iov[2] = {{&af, sizeof(af)}, {pdu->msg, pdu->N_bytes}};
+      int n = writev(_tun_fd, iov, 2);
+      if (n > 0) {
+        n -= static_cast<int>(sizeof(af));
+      }
+#else
       int n = write(_tun_fd, pdu->msg, pdu->N_bytes);
+#endif
       _wr_mutex.unlock();
 
       if (n > 0 && (pdu->N_bytes != static_cast<uint32_t>(n))) {
@@ -96,6 +117,86 @@ Gw::~Gw() {
   }
 }
 
+#ifdef __APPLE__
+void Gw::init() {
+  // macOS: create a utun interface via the kernel control socket. The interface
+  // lives as long as this process keeps the descriptor open.
+  // MODEM_TUN_INTERFACE=utunN requests a specific unit, anything else picks the
+  // next free one. MODEM_TUN_ADDRESS (optional) is assigned to the interface.
+  _tun_fd = socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
+  if (0 > _tun_fd) {
+    spdlog::error("Failed to open utun control socket: {}", strerror(errno));
+    _tun_fd = -1;
+    return;
+  }
+
+  struct ctl_info info = {};
+  strlcpy(info.ctl_name, UTUN_CONTROL_NAME, sizeof(info.ctl_name));
+  if (0 > ioctl(_tun_fd, CTLIOCGINFO, &info)) {
+    spdlog::error("Failed to look up utun control: {}", strerror(errno));
+    close(_tun_fd);
+    _tun_fd = -1;
+    return;
+  }
+
+  uint32_t unit = 0;  // 0 = let the kernel choose
+  const char* req_name = std::getenv("MODEM_TUN_INTERFACE");
+  if (req_name != nullptr && strncmp(req_name, "utun", 4) == 0 && req_name[4] != 0) {
+    unit = static_cast<uint32_t>(std::strtoul(req_name + 4, nullptr, 10)) + 1;
+  }
+
+  struct sockaddr_ctl addr = {};
+  addr.sc_len = sizeof(addr);
+  addr.sc_family = AF_SYSTEM;
+  addr.ss_sysaddr = AF_SYS_CONTROL;
+  addr.sc_id = info.ctl_id;
+  addr.sc_unit = unit;
+  if (0 > connect(_tun_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr))) {
+    spdlog::error("Failed to create utun interface (are you root?): {}", strerror(errno));
+    close(_tun_fd);
+    _tun_fd = -1;
+    return;
+  }
+  fcntl(_tun_fd, F_SETFD, FD_CLOEXEC);
+
+  char ifname[IFNAMSIZ] = {};
+  socklen_t ifname_len = sizeof(ifname);
+  if (0 > getsockopt(_tun_fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ifname, &ifname_len)) {
+    spdlog::warn("Could not read utun interface name: {}", strerror(errno));
+  }
+  spdlog::info("TUN interface {} created (fd {})", ifname, _tun_fd);
+
+  const char* tun_addr = std::getenv("MODEM_TUN_ADDRESS");
+  if (tun_addr != nullptr && *tun_addr != 0) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifaliasreq ifra = {};
+    strlcpy(ifra.ifra_name, ifname, sizeof(ifra.ifra_name));
+    auto* a = reinterpret_cast<struct sockaddr_in*>(&ifra.ifra_addr);
+    auto* d = reinterpret_cast<struct sockaddr_in*>(&ifra.ifra_broadaddr);
+    auto* m = reinterpret_cast<struct sockaddr_in*>(&ifra.ifra_mask);
+    a->sin_len = d->sin_len = m->sin_len = sizeof(struct sockaddr_in);
+    a->sin_family = d->sin_family = m->sin_family = AF_INET;
+    if (inet_pton(AF_INET, tun_addr, &a->sin_addr) != 1) {
+      spdlog::error("Invalid MODEM_TUN_ADDRESS {}", tun_addr);
+    } else {
+      d->sin_addr = a->sin_addr;  // point-to-point: destination = local address
+      m->sin_addr.s_addr = htonl(0xFFFFFF00);
+      if (0 > ioctl(s, SIOCAIFADDR, &ifra)) {
+        spdlog::warn("Failed to set address {} on {}: {}", tun_addr, ifname, strerror(errno));
+      } else {
+        spdlog::info("Assigned {} to {}", tun_addr, ifname);
+      }
+    }
+    struct ifreq ifr = {};
+    strlcpy(ifr.ifr_name, ifname, sizeof(ifr.ifr_name));
+    if (0 == ioctl(s, SIOCGIFFLAGS, &ifr)) {
+      ifr.ifr_flags |= IFF_UP;
+      ioctl(s, SIOCSIFFLAGS, &ifr);
+    }
+    close(s);
+  }
+}
+#else
 void Gw::init() {
   char* err_str = nullptr;
   struct ifreq ifr = {};
@@ -131,3 +232,4 @@ void Gw::init() {
     spdlog::warn("Failed to set TUNSETPERSIST\n");
   }
 }
+#endif  // __APPLE__

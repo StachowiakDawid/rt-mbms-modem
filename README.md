@@ -253,6 +253,34 @@ Alternatively, to configure a debug build:
 Build with:
 `` ninja ``
 
+## Building on macOS (Apple Silicon)
+
+The modem builds natively on macOS (tested on arm64 with AppleClang). Install the dependencies with Homebrew:
+
+````
+brew install cmake pkgconf boost fftw mbedtls@3 cpprestsdk spdlog libconfig argp-standalone gpsd soapysdr openssl
+````
+
+Install LimeSuiteNG (with its SoapySDR plugin) for LimeSDR support. On macOS the Soapy driver is called
+`limesuiteng`, so use `device_args = "driver=limesuiteng";` (see `supporting_files/5gmag-rt-macos.conf`).
+
+````
+git submodule update --init
+mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DENABLE_CLANG_TIDY=OFF
+make -j
+./modem -c ../supporting_files/5gmag-rt-macos.conf
+````
+
+Notes:
+* CMake automatically applies `supporting_files/macos/srsran-macos.patch` to the srsRAN submodule (arm64 detection,
+  timerfd/affinity/SCTP/endian replacements) and uses Homebrew's `mbedtls@3`.
+* macOS has no `/dev/net/tun`. The modem creates a `utun` interface itself, which requires running as root
+  (`sudo`). Set `MODEM_TUN_INTERFACE=utunN` to request a specific unit and `MODEM_TUN_ADDRESS=192.168.180.10` to
+  have the address assigned; the interface disappears when the modem exits. Without root everything except the
+  IP output works (the REST API and measurement files are still available).
+* CPU affinity is not supported on macOS and is ignored; there is no systemd unit or multicast-routing script.
+
 ## Installing
 `` sudo ninja install `` 
 

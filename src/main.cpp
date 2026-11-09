@@ -255,7 +255,11 @@ auto main(int argc, char **argv) -> int {
     exit(0);
   }
 
+#ifdef __APPLE__
+  std::string sdr_dev = "driver=limesuiteng";
+#else
   std::string sdr_dev = "driver=lime";
+#endif
   cfg.lookupValue("modem.sdr.device_args", sdr_dev);
   if (!sdr.init(sdr_dev, arguments.sample_file, arguments.write_sample_file)) {
     spdlog::error("Failed to initialize I/Q data source.");
